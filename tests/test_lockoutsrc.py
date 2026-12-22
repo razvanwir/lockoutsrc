@@ -1,0 +1,212 @@
+import io
+import json
+import sys
+import unittest
+from contextlib import redirect_stdout
+from datetime import datetime, timezone
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import lockoutsrc as ls
+
+FIXTURES = Path(__file__).resolve().parent / "fixtures"
+
+
+def load(name):
+    path = FIXTURES / name
+    return ls.parse_text(path.read_text(encoding="utf-8"), name)
+
+
+class ParseFormatsTest(unittest.TestCase):
+    def test_all_formats_parse_the_same_events(self):
+        summaries = {}
+        for name in ("events.xml", "events.json", "events.csv"):
+            events = load(name)
+            # 14 rows in the fixture, one is a 4624 success -> skipped.
+            self.assertEqual(len(events), 13, name)
+            self.assertEqual(sum(e.is_lockout for e in events), 3, name)
+            summaries[name] = sorted(
+                (e.time.isoformat(), e.event_id, e.user, e.source_key)
+                for e in events)
+        self.assertEqual(summaries["events.xml"], summaries["events.json"])
+        self.assertEqual(summaries["events.xml"], summaries["events.csv"])
+
+    def test_lockout_caller_computer(self):
+        lockouts = [e for e in load("events.xml") if e.is_lockout]
+        jdoe = [e for e in lockouts if e.user == "jdoe"]
+        self.assertEqual(len(jdoe), 2)
+        self.assertTrue(all(e.caller == "WS-1042" for e in jdoe))
+        self.assertTrue(all(e.computer == "DC01.example.com" for e in lockouts))
+
+    def test_failed_logon_fields(self):
+        failed = [e for e in load("events.json")
+                  if not e.is_lockout and e.user == "jdoe"]
+        self.assertEqual(len(failed), 7)
+        first = min(failed, key=lambda e: e.time)
+        self.assertEqual(first.workstation, "WS-1042")
+        self.assertEqual(first.ip, "192.0.2.44")
+        self.assertEqual(first.logon_type, "3")
+        self.assertEqual(first.substatus, "0xc000006a")
+
+    def test_xml_without_data_names_uses_positional_schema(self):
+        xml = """<Events><Event><System><EventID>4740</EventID>
+        <TimeCreated SystemTime="2026-12-22T09:05:40.1234567Z"/>
+        <Computer>DC01.example.com</Computer></System>
+        <EventData><Data>jdoe</Data><Data>EXAMPLE</Data><Data>S-1-5-21-1</Data>
+        <Data>S-1-5-18</Data><Data>DC01$</Data><Data>EXAMPLE</Data>
+        <Data>0x3e7</Data><Data>WS-1042</Data></EventData></Event></Events>"""
+        events = ls.parse_xml(xml)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0].user, "jdoe")
+        self.assertEqual(events[0].caller, "WS-1042")
+        self.assertEqual(events[0].time.hour, 9)
+
+    def test_get_winevent_json_properties_array(self):
+        # Raw `Get-WinEvent | ConvertTo-Json` shape: positional Properties.
+        payload = json.dumps([{
+            "Id": 4625,
+            "TimeCreated": "/Date(1797932460000)/",
+            "MachineName": "DC01.example.com",
+            "Properties": [{"Value": v} for v in [
+                "S-1-5-18", "DC01$", "EXAMPLE", "0x3e7", "S-1-5-21-1",
+                "jdoe", "EXAMPLE", "0xc000006d", "%%2313", "0xc000006a",
+                3, "NtLmSsp", "NTLM", "WS-1042", "-", "-", 0, "0x0", "-",
+                "192.0.2.44", 0]],
+        }])
+        events = ls.parse_json(payload)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0].user, "jdoe")
+        self.assertEqual(events[0].workstation, "WS-1042")
+        self.assertEqual(events[0].ip, "192.0.2.44")
+        self.assertEqual(events[0].logon_type, "3")
+        self.assertIsNotNone(events[0].time)
+
+    def test_numeric_substatus_normalized_to_hex(self):
+        # 0xC000006A as the signed integer Get-WinEvent Properties return.
+        payload = json.dumps([{"EventId": 4625, "User": "jdoe",
+                               "Workstation": "WS-1042",
+                               "SubStatus": -1073741718, "LogonType": 3}])
+        event = ls.parse_json(payload)[0]
+        self.assertEqual(event.substatus, "0xc000006a")
+        self.assertEqual(ls.SUBSTATUS[event.substatus], "wrong password")
+
+    def test_event_viewer_csv_message_only(self):
+        csv_text = (
+            "Level,Date and Time,Source,Event ID,Task Category,Description\n"
+            'Information,12/22/2026 9:05:40 AM,Microsoft-Windows-Security-Auditing,4740,User Account Management,'
+            '"A user account was locked out.\n\nSubject:\n\tAccount Name:\tDC01$\n\n'
+            'Account That Was Locked Out:\n\tAccount Name:\tjdoe\n\n'
+            'Additional Information:\n\tCaller Computer Name:\tWS-1042"\n')
+        events = ls.parse_csv(csv_text)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0].user, "jdoe")  # not the DC machine account
+        self.assertEqual(events[0].caller, "WS-1042")
+        self.assertEqual(events[0].time.year, 2026)
+
+    def test_semicolon_csv_and_utf16(self):
+        text = ("TimeCreated;EventId;User;CallerComputer\n"
+                "2026-12-22T09:05:40Z;4740;jdoe;WS-1042\n")
+        events = ls.parse_text(ls.decode_bytes(text.encode("utf-16")), "x.csv")
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0].caller, "WS-1042")
+
+
+class AnalysisTest(unittest.TestCase):
+    def setUp(self):
+        self.events = load("events.xml")
+        self.analysis = ls.analyze(self.events)
+
+    def test_grouping_and_likely_source(self):
+        jdoe = self.analysis["users"]["jdoe"]
+        self.assertEqual((jdoe.lockouts, jdoe.failed), (2, 7))
+        likely = jdoe.likely_source
+        self.assertEqual(likely.source, "WS-1042")
+        self.assertEqual((likely.lockouts, likely.failed), (2, 6))
+        self.assertEqual(likely.ips["192.0.2.44"], 6)
+        # The one-off typo on another machine stays a separate, minor source.
+        self.assertEqual(jdoe.sources["WS-2077"].failed, 1)
+
+    def test_ip_only_source(self):
+        asmith = self.analysis["users"]["asmith"]
+        self.assertEqual(asmith.sources["198.51.100.7"].failed, 3)
+        self.assertEqual(asmith.sources["RAS-GW01"].lockouts, 1)
+
+    def test_timeline_and_breakdowns(self):
+        timeline = self.analysis["timeline"]
+        hour9 = datetime(2026, 12, 22, 9, tzinfo=timezone.utc)
+        self.assertEqual(timeline[(hour9, 4740)], 2)
+        self.assertEqual(timeline[(hour9, 4625)], 6)
+        self.assertEqual(self.analysis["logon_types"]["10"], 3)
+        self.assertEqual(self.analysis["substatuses"]["0xc000006a"], 9)
+
+    def test_hostname_variants_group_together(self):
+        self.assertEqual(ls.normalize_source("ws-1042.example.com"), "WS-1042")
+        self.assertEqual(ls.normalize_source("WS-1042"), "WS-1042")
+        self.assertEqual(ls.normalize_source("-"), "(unknown)")
+
+
+class FilterTest(unittest.TestCase):
+    def setUp(self):
+        self.events = load("events.csv")
+
+    def test_user_filter_accepts_domain_forms(self):
+        for form in ("jdoe", "EXAMPLE\\jdoe", "jdoe@example.com", "JDOE"):
+            got = ls.filter_events(self.events, form, None)
+            self.assertEqual(len(got), 9, form)
+            self.assertTrue(all(e.user == "jdoe" for e in got))
+
+    def test_since_filter(self):
+        since = ls.parse_since("2026-12-22T11:00")
+        got = ls.filter_events(self.events, None, since)
+        self.assertEqual(len(got), 4)  # asmith only
+        self.assertTrue(all(e.user == "asmith" for e in got))
+
+    def test_relative_since(self):
+        now = datetime(2026, 12, 22, 12, 0, tzinfo=timezone.utc)
+        self.assertEqual(ls.parse_since("24h", now),
+                         datetime(2026, 12, 21, 12, 0, tzinfo=timezone.utc))
+        self.assertEqual(ls.parse_since("7d", now),
+                         datetime(2026, 12, 15, 12, 0, tzinfo=timezone.utc))
+        with self.assertRaises(ValueError):
+            ls.parse_since("yesterday-ish")
+
+
+class CliTest(unittest.TestCase):
+    def run_cli(self, argv):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = ls.main(argv)
+        return code, out.getvalue()
+
+    def test_text_report(self):
+        code, out = self.run_cli([str(FIXTURES / "events.xml"), "--user", "jdoe"])
+        self.assertEqual(code, 0)
+        self.assertIn("Likely source: WS-1042", out)
+        self.assertNotIn("asmith", out)
+
+    def test_json_report(self):
+        code, out = self.run_cli([str(FIXTURES / "events.json"),
+                                  "--format", "json"])
+        self.assertEqual(code, 0)
+        report = json.loads(out)
+        self.assertEqual(report["lockouts"], 3)
+        self.assertEqual(report["failed_logons"], 10)
+        jdoe = next(u for u in report["users"] if u["user"] == "jdoe")
+        self.assertEqual(jdoe["likely_source"], "WS-1042")
+        self.assertEqual(report["substatuses"]["0xc000006a"]["meaning"],
+                         "wrong password")
+
+    def test_missing_file_is_clean_error(self):
+        code, _ = self.run_cli([str(FIXTURES / "nope.xml")])
+        self.assertEqual(code, 2)
+
+    def test_no_matches_still_reports(self):
+        code, out = self.run_cli([str(FIXTURES / "events.csv"),
+                                  "--user", "nobody"])
+        self.assertEqual(code, 0)
+        self.assertIn("No 4740/4625 events matched", out)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lockoutsrc"
+version = "0.1.0"
+description = "Find the source of AD account lockouts from an export of Security events 4740 and 4625"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+keywords = ["active-directory", "account-lockout", "windows", "sysadmin", "cli"]
+classifiers = [
+    "Environment :: Console",
+    "Intended Audience :: Information Technology",
+    "Intended Audience :: System Administrators",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+]
+
+[project.scripts]
+lockoutsrc = "lockoutsrc:run"
+
+[project.urls]
+Homepage = "https://github.com/razvanwir/lockoutsrc"
+
+[tool.setuptools]
+py-modules = ["lockoutsrc"]
