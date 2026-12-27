@@ -29,7 +29,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 LOCKOUT_ID = 4740
 FAILED_LOGON_ID = 4625
@@ -107,7 +107,7 @@ class Event:
 def normalize_source(value: str) -> str:
     """Grouping key for a source: hostnames case-insensitively, IPs as-is."""
     v = (value or "").strip().rstrip(".")
-    if not v or v == "-":
+    if not v or v == "-" or v.lower() in ("unknown", "(unknown)"):
         return "(unknown)"
     if re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", v) or ":" in v:
         return v.lower()
@@ -160,8 +160,12 @@ def parse_time(value) -> datetime | None:
     return dt
 
 
-def parse_since(value: str, now: datetime | None = None) -> datetime:
-    """--since accepts an ISO date/datetime or a relative span: 30m, 24h, 7d."""
+def _parse_when(value: str, flag: str, now: datetime | None = None,
+                date_only_end: bool = False) -> datetime:
+    """Shared --since/--until parsing: ISO date/datetime or a relative
+    span ago (30m, 24h, 7d), so `--since 7d --until 24h` is the window
+    from a week ago up to a day ago. A date-only --until means the whole
+    of that day, not midnight at its start."""
     m = re.fullmatch(r"(\d+)\s*([mhdw])", value.strip().lower())
     if m:
         amount, unit = int(m.group(1)), m.group(2)
@@ -171,9 +175,22 @@ def parse_since(value: str, now: datetime | None = None) -> datetime:
     dt = parse_time(value)
     if dt is None:
         raise ValueError(
-            f"cannot parse --since value {value!r} "
+            f"cannot parse {flag} value {value!r} "
             "(use e.g. 2026-12-22, 2026-12-22T09:00, 24h, 7d)")
+    if date_only_end and re.fullmatch(r"\d{4}-\d{2}-\d{2}", value.strip()):
+        dt += timedelta(days=1) - timedelta(microseconds=1)
     return dt
+
+
+def parse_since(value: str, now: datetime | None = None) -> datetime:
+    """--since accepts an ISO date/datetime or a relative span: 30m, 24h, 7d."""
+    return _parse_when(value, "--since", now)
+
+
+def parse_until(value: str, now: datetime | None = None) -> datetime:
+    """--until is the inclusive upper bound matching --since; a bare date
+    covers that whole day."""
+    return _parse_when(value, "--until", now, date_only_end=True)
 
 
 # --------------------------------------------------------------------------
@@ -495,14 +512,40 @@ def analyze(events: list[Event]) -> dict:
     }
 
 
+def _source_key_wanted(value: str) -> str:
+    if value.strip().lower() in ("unknown", "(unknown)", "-"):
+        return "(unknown)"
+    return normalize_source(value)
+
+
+def _matches_source(event: Event, wanted: set[str]) -> bool:
+    # Match the displayed source, but also the raw fields behind it: a
+    # 4625 grouped under its workstation is still findable by its IP,
+    # and a 4740 by its caller computer.
+    candidates = {event.source_key}
+    for value in (event.ip, event.caller, event.workstation):
+        if value:
+            candidates.add(normalize_source(value))
+    return bool(candidates & wanted)
+
+
 def filter_events(events: list[Event], user: str | None,
-                  since: datetime | None) -> list[Event]:
+                  since: datetime | None, *,
+                  until: datetime | None = None,
+                  source: str | list[str] | None = None) -> list[Event]:
     out = events
     if user:
         wanted = clean_user(user).lower()
         out = [e for e in out if e.user.lower() == wanted]
     if since:
         out = [e for e in out if e.time is not None and e.time >= since]
+    if until:
+        out = [e for e in out if e.time is not None and e.time <= until]
+    if source:
+        values = [source] if isinstance(source, str) else list(source)
+        wanted_keys = {_source_key_wanted(v) for v in values if v.strip()}
+        if wanted_keys:
+            out = [e for e in out if _matches_source(e, wanted_keys)]
     return out
 
 
@@ -638,6 +681,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--since", metavar="WHEN",
                         help="only events at/after WHEN: 2026-12-22, "
                              "2026-12-22T09:00, or relative 30m / 24h / 7d")
+    parser.add_argument("--until", metavar="WHEN",
+                        help="only events at/before WHEN (same forms as "
+                             "--since; a bare date covers that whole day)")
+    parser.add_argument("--source", metavar="NAME", action="append",
+                        help="only events from this source: hostname "
+                             "(WS-1042 or ws-1042.example.com), IP, or "
+                             "'unknown'; repeat to match several sources")
     parser.add_argument("--top", type=int, default=10, metavar="N",
                         help="max sources listed per user (default 10)")
     parser.add_argument("--format", choices=("text", "json"), default="text",
@@ -651,8 +701,13 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         since = parse_since(args.since) if args.since else None
+        until = parse_until(args.until) if args.until else None
     except ValueError as exc:
         print(f"lockoutsrc: {exc}", file=sys.stderr)
+        return 2
+    if since and until and since > until:
+        print("lockoutsrc: --since is after --until, so the window is empty",
+              file=sys.stderr)
         return 2
 
     events: list[Event] = []
@@ -670,7 +725,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"lockoutsrc: cannot parse {name}: {exc}", file=sys.stderr)
             return 2
 
-    events = filter_events(events, args.user, since)
+    events = filter_events(events, args.user, since,
+                           until=until, source=args.source)
     analysis = analyze(events)
     if args.format == "json":
         print(render_json(events, analysis, args.top))

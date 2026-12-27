@@ -2,7 +2,7 @@ import io
 import json
 import sys
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -171,12 +171,73 @@ class FilterTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             ls.parse_since("yesterday-ish")
 
+    def test_until_filter_is_inclusive(self):
+        until = ls.parse_until("2026-12-22T09:35:02")
+        got = ls.filter_events(self.events, None, None, until=until)
+        # jdoe up to and including the second lockout at 09:35:02.
+        self.assertEqual(len(got), 8)
+        self.assertTrue(all(e.user == "jdoe" for e in got))
+
+    def test_until_bare_date_covers_the_whole_day(self):
+        got = ls.filter_events(self.events, None, None,
+                               until=ls.parse_until("2026-12-22"))
+        self.assertEqual(len(got), 13)
+        got = ls.filter_events(self.events, None, None,
+                               until=ls.parse_until("2026-12-21"))
+        self.assertEqual(got, [])
+
+    def test_since_until_window(self):
+        got = ls.filter_events(
+            self.events, None,
+            ls.parse_since("2026-12-22T10:00"),
+            until=ls.parse_until("2026-12-22T11:10"))
+        # jdoe's one-off typo at 10:12 plus asmith's four events.
+        self.assertEqual(len(got), 5)
+        self.assertEqual({e.user for e in got}, {"jdoe", "asmith"})
+
+    def test_relative_until(self):
+        now = datetime(2026, 12, 22, 12, 0, tzinfo=timezone.utc)
+        self.assertEqual(ls.parse_until("24h", now),
+                         datetime(2026, 12, 21, 12, 0, tzinfo=timezone.utc))
+        with self.assertRaises(ValueError) as ctx:
+            ls.parse_until("tomorrow-ish")
+        self.assertIn("--until", str(ctx.exception))
+
+    def test_source_filter_hostname_variants(self):
+        for form in ("WS-1042", "ws-1042", "ws-1042.example.com"):
+            got = ls.filter_events(self.events, None, None, source=form)
+            # 6 failed logons + 2 lockouts, all jdoe.
+            self.assertEqual(len(got), 8, form)
+            self.assertTrue(all(e.user == "jdoe" for e in got), form)
+
+    def test_source_filter_by_ip(self):
+        got = ls.filter_events(self.events, None, None, source="192.0.2.44")
+        # The 4625s carry the IP; the 4740s only name the caller computer.
+        self.assertEqual(len(got), 6)
+        self.assertTrue(all(not e.is_lockout for e in got))
+
+    def test_source_filter_multiple_sources(self):
+        # Gateway lockout + the IP behind it, as in the README's VPN quirk.
+        got = ls.filter_events(self.events, None, None,
+                               source=["RAS-GW01", "198.51.100.7"])
+        self.assertEqual(len(got), 4)
+        self.assertTrue(all(e.user == "asmith" for e in got))
+
+    def test_source_filter_no_match_and_unknown(self):
+        self.assertEqual(
+            ls.filter_events(self.events, None, None, source="WS-9999"), [])
+        orphan = ls.Event(time=None, event_id=4625, user="jdoe",
+                          source="(unknown)")
+        got = ls.filter_events([orphan], None, None, source="unknown")
+        self.assertEqual(got, [orphan])
+
 
 class CliTest(unittest.TestCase):
     def run_cli(self, argv):
-        out = io.StringIO()
-        with redirect_stdout(out):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
             code = ls.main(argv)
+        self.last_stderr = err.getvalue()
         return code, out.getvalue()
 
     def test_text_report(self):
@@ -206,6 +267,40 @@ class CliTest(unittest.TestCase):
                                   "--user", "nobody"])
         self.assertEqual(code, 0)
         self.assertIn("No 4740/4625 events matched", out)
+
+    def test_until_and_source_cli(self):
+        code, out = self.run_cli([str(FIXTURES / "events.csv"),
+                                  "--until", "2026-12-22T10:00",
+                                  "--source", "ws-1042.example.com",
+                                  "--format", "json"])
+        self.assertEqual(code, 0)
+        report = json.loads(out)
+        self.assertEqual(report["events_analyzed"], 8)
+        self.assertEqual(report["lockouts"], 2)
+        self.assertEqual([u["user"] for u in report["users"]], ["jdoe"])
+
+    def test_repeated_source_cli(self):
+        code, out = self.run_cli([str(FIXTURES / "events.csv"),
+                                  "--source", "RAS-GW01",
+                                  "--source", "198.51.100.7",
+                                  "--format", "json"])
+        self.assertEqual(code, 0)
+        report = json.loads(out)
+        self.assertEqual(report["events_analyzed"], 4)
+        self.assertEqual([u["user"] for u in report["users"]], ["asmith"])
+
+    def test_invalid_until_is_clean_error(self):
+        code, _ = self.run_cli([str(FIXTURES / "events.csv"),
+                                "--until", "tomorrow-ish"])
+        self.assertEqual(code, 2)
+        self.assertIn("--until", self.last_stderr)
+
+    def test_since_after_until_is_clean_error(self):
+        code, _ = self.run_cli([str(FIXTURES / "events.csv"),
+                                "--since", "2026-12-23",
+                                "--until", "2026-12-22"])
+        self.assertEqual(code, 2)
+        self.assertIn("--since is after --until", self.last_stderr)
 
 
 if __name__ == "__main__":

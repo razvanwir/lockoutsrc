@@ -94,13 +94,27 @@ lockoutsrc events.xml                    # full report, all users
 lockoutsrc events.csv --user jdoe        # one account (EXAMPLE\jdoe works too)
 lockoutsrc dc01.xml dc02.xml --since 24h # several DCs, last 24 hours
 lockoutsrc events.json --since 2026-12-22T09:00
+lockoutsrc events.xml --since 2026-12-22T09:00 --until 2026-12-22T10:00
+lockoutsrc events.xml --source WS-1042   # one machine (FQDN works too)
+lockoutsrc events.xml --source RAS-GW01 --source 198.51.100.7
 lockoutsrc events.xml --format json      # machine-readable report
 lockoutsrc events.xml --top 5            # at most 5 sources per user
 cat events.xml | lockoutsrc -            # stdin
 ```
 
 `--since` accepts an ISO date/datetime (`2026-12-22`, `2026-12-22T09:00`)
-or a relative span (`30m`, `24h`, `7d`, `2w`). Times in the report are UTC.
+or a relative span (`30m`, `24h`, `7d`, `2w`). `--until` is its inclusive
+upper-bound pair and takes the same forms, so `--since 7d --until 24h` is
+the window from a week ago up to a day ago; a bare `--until 2026-12-22`
+covers that whole day. Times in the report are UTC.
+
+`--source` keeps only events from one source: a hostname (`WS-1042`,
+`ws-1042.example.com` — case and domain suffix don't matter), an IP, or
+`unknown` for events with no source at all. Repeat it to match several
+sources at once. Note that 4740 lockouts name the caller computer but
+carry no IP, so filtering by IP alone shows the failed logons leading up
+to a lockout, not the lockout itself — add the hostname as a second
+`--source` to see both.
 
 Example (from the fictional fixture in `tests/fixtures/`):
 
@@ -130,7 +144,8 @@ One quirk to know: for VPN/RAS or RADIUS logons, the 4740 caller computer
 is often the gateway (e.g. `RAS-GW01`) while the 4625s carry the real
 source IP, so they show as two sources for the same user. Correlate them
 by time — failures from the IP right before a lockout from the gateway
-are the same incident.
+are the same incident. `--source RAS-GW01 --source 198.51.100.7` puts
+both halves in one report.
 
 ## Supported input shapes
 
