@@ -98,6 +98,7 @@ lockoutsrc events.xml --since 2026-12-22T09:00 --until 2026-12-22T10:00
 lockoutsrc events.xml --source WS-1042   # one machine (FQDN works too)
 lockoutsrc events.xml --source RAS-GW01 --source 198.51.100.7
 lockoutsrc events.xml --format json      # machine-readable report
+lockoutsrc events.xml --quiet            # summary only, one line per user
 lockoutsrc events.xml --top 5            # at most 5 sources per user
 cat events.xml | lockoutsrc -            # stdin
 ```
@@ -115,6 +116,15 @@ sources at once. Note that 4740 lockouts name the caller computer but
 carry no IP, so filtering by IP alone shows the failed logons leading up
 to a lockout, not the lockout itself — add the hostname as a second
 `--source` to see both.
+
+`--quiet` is the short version for a ticket or a chat message: a
+header line plus one line per user with the likely source.
+
+```text
+$ lockoutsrc tests/fixtures/events.csv --user jdoe --quiet
+events=9 lockouts=2 failed=7 users=1
+jdoe lockouts=2 failed=7 likely_source=WS-1042
+```
 
 Example (from the fictional fixture in `tests/fixtures/`):
 

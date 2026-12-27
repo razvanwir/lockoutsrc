@@ -29,7 +29,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 LOCKOUT_ID = 4740
 FAILED_LOGON_ID = 4625
@@ -219,14 +219,27 @@ def _norm_key(key: str) -> str:
     return re.sub(r"[^a-z0-9]", "", str(key).lower())
 
 
-def pick(fields: dict, name: str) -> str:
-    """Look up a logical field in a raw dict, alias- and case-insensitive."""
-    lookup = {_norm_key(k): v for k, v in fields.items()}
-    for alias in ALIASES[name]:
-        value = lookup.get(_norm_key(alias))
+# Alias spellings normalized once at import, not once per field lookup.
+_ALIASES_NORM = {name: tuple(_norm_key(a) for a in aliases)
+                 for name, aliases in ALIASES.items()}
+
+
+def _lookup(fields: dict) -> dict:
+    """Raw fields keyed by normalized name, built once per event."""
+    return {_norm_key(k): v for k, v in fields.items()}
+
+
+def _pick(lookup: dict, name: str) -> str:
+    for alias in _ALIASES_NORM[name]:
+        value = lookup.get(alias)
         if value is not None and str(value).strip() not in ("", "-"):
             return str(value).strip()
     return ""
+
+
+def pick(fields: dict, name: str) -> str:
+    """Look up a logical field in a raw dict, alias- and case-insensitive."""
+    return _pick(_lookup(fields), name)
 
 
 MESSAGE_PATTERNS = {
@@ -258,7 +271,10 @@ def fields_from_message(message: str) -> dict:
 
 
 def event_from_fields(fields: dict) -> Event | None:
-    raw_id = pick(fields, "event_id")
+    # One normalized lookup for every field of this event; rebuilding it
+    # per pick() was the hot spot on large exports.
+    lookup = _lookup(fields)
+    raw_id = _pick(lookup, "event_id")
     m = re.search(r"\d+", raw_id or "")
     if not m:
         return None
@@ -266,11 +282,11 @@ def event_from_fields(fields: dict) -> Event | None:
     if event_id not in SUPPORTED_IDS:
         return None
 
-    message = pick(fields, "message")
+    message = _pick(lookup, "message")
     from_msg = fields_from_message(message) if message else {}
 
     def get(name: str) -> str:
-        return pick(fields, name) or from_msg.get(name, "")
+        return _pick(lookup, name) or from_msg.get(name, "")
 
     user = clean_user(get("user"))
     logon_type = get("logon_type")
@@ -288,7 +304,7 @@ def event_from_fields(fields: dict) -> Event | None:
     # Source priority: 4740 caller computer, then 4625 workstation, then IP.
     source = caller or workstation or ip or "(unknown)"
     return Event(
-        time=parse_time(pick(fields, "time")),
+        time=parse_time(_pick(lookup, "time")),
         event_id=event_id,
         user=user or "(unknown)",
         source=source,
@@ -477,7 +493,12 @@ def _touch(obj, when: datetime | None) -> None:
 
 
 def analyze(events: list[Event]) -> dict:
+    """Group events by user/source, collecting every counter in one pass."""
     users: dict[str, UserStats] = {}
+    timeline: Counter = Counter()
+    logon_types: Counter = Counter()
+    substatuses: Counter = Counter()
+    computers: Counter = Counter()
     for event in sorted(events, key=lambda e: e.time or datetime.min.replace(tzinfo=timezone.utc)):
         key = event.user.lower()
         stats = users.setdefault(key, UserStats(user=event.user))
@@ -494,23 +515,22 @@ def analyze(events: list[Event]) -> dict:
         else:
             stats.failed += 1
             src.failed += 1
-
-    timeline: Counter = Counter()
-    for event in events:
+            if event.logon_type:
+                logon_types[event.logon_type] += 1
+            if event.substatus:
+                substatuses[event.substatus] += 1
         if event.time:
             bucket = event.time.replace(minute=0, second=0, microsecond=0)
             timeline[(bucket, event.event_id)] += 1
-
+        if event.computer:
+            computers[event.computer] += 1
     return {
         "users": users,
         "timeline": timeline,
-        "logon_types": Counter(e.logon_type for e in events
-                               if not e.is_lockout and e.logon_type),
-        "substatuses": Counter(e.substatus for e in events
-                               if not e.is_lockout and e.substatus),
-        "computers": Counter(e.computer for e in events if e.computer),
+        "logon_types": logon_types,
+        "substatuses": substatuses,
+        "computers": computers,
     }
-
 
 def _source_key_wanted(value: str) -> str:
     if value.strip().lower() in ("unknown", "(unknown)", "-"):
@@ -624,6 +644,21 @@ def render_text(events: list[Event], analysis: dict, top: int) -> str:
     return "\n".join(lines)
 
 
+def render_quiet(events: list[Event], analysis: dict) -> str:
+    """Summary only: one header line, then one line per user."""
+    lockouts = sum(1 for e in events if e.is_lockout)
+    users = sorted(analysis["users"].values(),
+                   key=lambda u: (u.lockouts, u.failed), reverse=True)
+    lines = [f"events={len(events)} lockouts={lockouts} "
+             f"failed={len(events) - lockouts} users={len(users)}"]
+    for stats in users:
+        likely = stats.likely_source
+        lines.append(
+            f"{stats.user} lockouts={stats.lockouts} failed={stats.failed} "
+            f"likely_source={likely.source if likely else '-'}")
+    return "\n".join(lines)
+
+
 def render_json(events: list[Event], analysis: dict, top: int) -> str:
     users = []
     for stats in sorted(analysis["users"].values(),
@@ -690,6 +725,8 @@ def build_parser() -> argparse.ArgumentParser:
                              "'unknown'; repeat to match several sources")
     parser.add_argument("--top", type=int, default=10, metavar="N",
                         help="max sources listed per user (default 10)")
+    parser.add_argument("--quiet", action="store_true",
+                        help="summary only: one header line, one line per user")
     parser.add_argument("--format", choices=("text", "json"), default="text",
                         help="report format (default text)")
     parser.add_argument("--version", action="version",
@@ -730,6 +767,8 @@ def main(argv: list[str] | None = None) -> int:
     analysis = analyze(events)
     if args.format == "json":
         print(render_json(events, analysis, args.top))
+    elif args.quiet:
+        print(render_quiet(events, analysis))
     else:
         print(render_text(events, analysis, args.top))
     return 0

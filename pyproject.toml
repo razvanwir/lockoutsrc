@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lockoutsrc"
-version = "0.2.0"
+version = "0.3.0"
 description = "Find the source of AD account lockouts from an export of Security events 4740 and 4625"
 readme = "README.md"
 license = { text = "MIT" }

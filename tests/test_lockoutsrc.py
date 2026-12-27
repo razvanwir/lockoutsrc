@@ -303,5 +303,30 @@ class CliTest(unittest.TestCase):
         self.assertIn("--since is after --until", self.last_stderr)
 
 
+class QuietAndLookupTests(unittest.TestCase):
+    def test_render_quiet(self):
+        events = load("events.csv")
+        jdoe = ls.filter_events(events, "jdoe", None)
+        text = ls.render_quiet(jdoe, ls.analyze(jdoe))
+        self.assertEqual(text.splitlines(), [
+            "events=9 lockouts=2 failed=7 users=1",
+            "jdoe lockouts=2 failed=7 likely_source=WS-1042",
+        ])
+
+    def test_render_quiet_empty(self):
+        self.assertEqual(ls.render_quiet([], ls.analyze([])),
+                         "events=0 lockouts=0 failed=0 users=0")
+
+    def test_pick_aliases_unchanged(self):
+        fields = {"Event ID": "4740", "Target UserName": "jdoe",
+                  "Caller Computer Name": "WS-1042", "IpAddress": "-"}
+        self.assertEqual(ls.pick(fields, "event_id"), "4740")
+        self.assertEqual(ls.pick(fields, "user"), "jdoe")
+        self.assertEqual(ls.pick(fields, "caller"), "WS-1042")
+        self.assertEqual(ls.pick(fields, "ip"), "")  # "-" means absent
+        event = ls.event_from_fields(fields)
+        self.assertEqual((event.user, event.source), ("jdoe", "WS-1042"))
+
+
 if __name__ == "__main__":
     unittest.main()
