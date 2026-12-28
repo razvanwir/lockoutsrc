@@ -29,7 +29,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 
 LOCKOUT_ID = 4740
 FAILED_LOGON_ID = 4625
@@ -156,7 +156,12 @@ def parse_time(value) -> datetime | None:
         if dt is None:
             return None
     if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
+        # Naive timestamps come from local-time exports (Event Viewer
+        # CSV, Get-WinEvent TimeCreated): they are wall-clock time on
+        # the exporting machine, not UTC. Interpret them in this
+        # machine's local timezone and convert, instead of silently
+        # shifting the whole report by the UTC offset.
+        dt = dt.astimezone(timezone.utc)
     return dt
 
 
@@ -736,6 +741,13 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.top < 1:
+        print("lockoutsrc: --top must be at least 1", file=sys.stderr)
+        return 2
+    if args.quiet and args.format == "json":
+        print("lockoutsrc: --quiet cannot be combined with --format json",
+              file=sys.stderr)
+        return 2
     try:
         since = parse_since(args.since) if args.since else None
         until = parse_until(args.until) if args.until else None

@@ -270,7 +270,7 @@ class CliTest(unittest.TestCase):
 
     def test_until_and_source_cli(self):
         code, out = self.run_cli([str(FIXTURES / "events.csv"),
-                                  "--until", "2026-12-22T10:00",
+                                  "--until", "2026-12-22T10:00Z",
                                   "--source", "ws-1042.example.com",
                                   "--format", "json"])
         self.assertEqual(code, 0)
@@ -312,6 +312,32 @@ class QuietAndLookupTests(unittest.TestCase):
             "events=9 lockouts=2 failed=7 users=1",
             "jdoe lockouts=2 failed=7 likely_source=WS-1042",
         ])
+
+    def test_top_and_quiet_json_validation(self):
+        for argv in (["--top", "0"], ["--top", "-1"],
+                     ["--quiet", "--format", "json"]):
+            code = ls.main([str(FIXTURES / "events.csv")] + argv)
+            self.assertEqual(code, 2, argv)
+
+    def test_naive_time_is_local_not_utc(self):
+        # Regression: naive export timestamps were treated as UTC,
+        # shifting reports by the local offset.
+        import os, time
+        if not hasattr(time, "tzset"):
+            self.skipTest("tzset unavailable")
+        old = os.environ.get("TZ")
+        os.environ["TZ"] = "Europe/Bucharest"
+        time.tzset()
+        try:
+            parsed = ls.parse_time("2026-12-22 09:01:12")
+        finally:
+            if old is None:
+                del os.environ["TZ"]
+            else:
+                os.environ["TZ"] = old
+            time.tzset()
+        # Bucharest is UTC+2 in December: 09:01 local = 07:01 UTC.
+        self.assertEqual(parsed.hour, 7)
 
     def test_render_quiet_empty(self):
         self.assertEqual(ls.render_quiet([], ls.analyze([])),

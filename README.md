@@ -2,7 +2,7 @@
 
 > An AD account keeps locking out. Find which machine, service or IP is doing it.
 
-![stack](https://img.shields.io/badge/python-3.10%2B-0a0f0d?style=flat-square&logo=python&logoColor=ffb000) ![license](https://img.shields.io/badge/license-MIT-0a0f0d?style=flat-square)
+Python 3.10+, MIT license.
 
 `lockoutsrc` reads an export of Windows Security events — **4740** (account
 locked out, includes the caller computer) and **4625** (failed logon,
@@ -107,7 +107,12 @@ cat events.xml | lockoutsrc -            # stdin
 or a relative span (`30m`, `24h`, `7d`, `2w`). `--until` is its inclusive
 upper-bound pair and takes the same forms, so `--since 7d --until 24h` is
 the window from a week ago up to a day ago; a bare `--until 2026-12-22`
-covers that whole day. Times in the report are UTC.
+covers that whole day. Times in the report are UTC. Timestamps in the
+export that carry no timezone (Event Viewer CSV, `Get-WinEvent`
+`TimeCreated`) are local wall-clock time on the DC; lockoutsrc reads
+them in this machine's local timezone and converts to UTC, so run it
+in the same timezone as the DC (or export XML, which is UTC) if the
+absolute times matter.
 
 `--source` keeps only events from one source: a hostname (`WS-1042`,
 `ws-1042.example.com` — case and domain suffix don't matter), an IP, or
@@ -167,6 +172,28 @@ both halves in one report.
 
 Events other than 4740/4625 in the export are ignored, so exporting a
 broader query is fine.
+
+## Limits and known issues
+
+- **Same username, different domains merge.** Grouping is by bare
+  account name (`jdoe`), so `EXAMPLE\jdoe` and `OTHER\jdoe` in one
+  export land in a single user section. Known issue, not fixed yet;
+  filter the export per domain if that matters.
+- **Overlapping exports double-count.** Passing the same export
+  twice, or two exports whose time ranges overlap, counts those
+  events twice. There is no de-duplication by event record ID yet.
+  Export each DC once, with non-overlapping ranges.
+- The rendered-message parsing (Event Viewer CSV) matches English
+  field labels (`Account Name:`, `Caller Computer Name:`, ...). On a
+  localized Windows, prefer the XML or shaped CSV/JSON export,
+  which carry field names instead of message text.
+- Hostnames are grouped by short name, so `WS-1042` in two different
+  DNS domains would also merge into one source.
+- The whole export is read into memory. Fine for DC exports of
+  4740/4625; do not point it at a multi-GB full Security log.
+- Not yet tested against an export from a live domain controller;
+  the fixtures are fictional and the parsers are checked against
+  each other across CSV/JSON/XML.
 
 ## Tests
 
