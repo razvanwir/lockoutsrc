@@ -103,6 +103,17 @@ lockoutsrc events.xml --top 5            # at most 5 sources per user
 cat events.xml | lockoutsrc -            # stdin
 ```
 
+Overlapping exports do not double-count. When several files are passed,
+an event that appears in more than one of them — the same export passed
+twice, two exports with overlapping time ranges, or the same event
+exported from two DCs — is counted once, and the report says how many
+duplicate copies were removed. Identical events inside a single export
+are kept as they are: a burst of failed logons within the same second
+is real. Matching uses the timestamp, user, source, IP, logon type and
+SubStatus, so the same event exported in shapes that carry different
+timestamp precision or missing fields may not be recognized as a
+duplicate.
+
 `--since` accepts an ISO date/datetime (`2026-12-22`, `2026-12-22T09:00`)
 or a relative span (`30m`, `24h`, `7d`, `2w`). `--until` is its inclusive
 upper-bound pair and takes the same forms, so `--since 7d --until 24h` is
@@ -179,10 +190,6 @@ broader query is fine.
   account name (`jdoe`), so `EXAMPLE\jdoe` and `OTHER\jdoe` in one
   export land in a single user section. Known issue, not fixed yet;
   filter the export per domain if that matters.
-- **Overlapping exports double-count.** Passing the same export
-  twice, or two exports whose time ranges overlap, counts those
-  events twice. There is no de-duplication by event record ID yet.
-  Export each DC once, with non-overlapping ranges.
 - The rendered-message parsing (Event Viewer CSV) matches English
   field labels (`Account Name:`, `Caller Computer Name:`, ...). On a
   localized Windows, prefer the XML or shaped CSV/JSON export,

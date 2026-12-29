@@ -232,6 +232,73 @@ class FilterTest(unittest.TestCase):
         self.assertEqual(got, [orphan])
 
 
+class DeduplicationTest(unittest.TestCase):
+    def failed(self, second=12, microsecond=0, **overrides):
+        fields = dict(
+            time=datetime(2026, 12, 22, 9, 1, second, microsecond,
+                          tzinfo=timezone.utc),
+            event_id=4625, user="jdoe", source="WS-1042",
+            ip="192.0.2.44", workstation="WS-1042",
+            computer="DC01.example.com", logon_type="3",
+            substatus="0xc000006a")
+        fields.update(overrides)
+        return ls.Event(**fields)
+
+    def test_same_event_in_overlapping_exports_counted_once(self):
+        # The same event exported from two DCs: logging DC, hostname
+        # form and user case differ, the event itself does not.
+        from_dc01 = self.failed()
+        from_dc02 = self.failed(user="JDOE", source="ws-1042.example.com",
+                                workstation="ws-1042.example.com",
+                                computer="DC02.example.com")
+        merged, removed = ls.merge_event_exports([[from_dc01], [from_dc02]])
+        self.assertEqual(merged, [from_dc01])
+        self.assertEqual(removed, 1)
+
+    def test_legitimate_duplicates_in_one_export_are_kept(self):
+        # Two identical failed logons in the same second, in one file:
+        # a real burst, not an overlap.
+        merged, removed = ls.merge_event_exports(
+            [[self.failed(), self.failed()]])
+        self.assertEqual(len(merged), 2)
+        self.assertEqual(removed, 0)
+
+    def test_overlap_keeps_the_largest_per_export_count(self):
+        # One export saw the burst twice, the overlapping one once:
+        # the answer is two, not one (blind set) and not three (sum).
+        merged, removed = ls.merge_event_exports(
+            [[self.failed(), self.failed()], [self.failed()]])
+        self.assertEqual(len(merged), 2)
+        self.assertEqual(removed, 1)
+        merged, removed = ls.merge_event_exports(
+            [[self.failed()], [self.failed(), self.failed()]])
+        self.assertEqual(len(merged), 2)
+        self.assertEqual(removed, 1)
+
+    def test_different_events_are_untouched(self):
+        variants = [
+            self.failed(second=13),                     # later
+            self.failed(microsecond=500000),            # fraction later
+            self.failed(user="asmith"),                 # other user
+            self.failed(source="WS-2077", ip="192.0.2.91",
+                        workstation="WS-2077"),         # other source
+            self.failed(substatus="0xc0000234"),        # other reason
+            self.failed(logon_type="10"),               # other logon type
+            self.failed(event_id=4740, source="WS-1042", ip="",
+                        workstation="", caller="WS-1042",
+                        logon_type="", substatus=""),   # lockout, not 4625
+        ]
+        merged, removed = ls.merge_event_exports([[self.failed()], variants])
+        self.assertEqual(len(merged), 1 + len(variants))
+        self.assertEqual(removed, 0)
+
+    def test_non_overlapping_exports_merge_fully(self):
+        merged, removed = ls.merge_event_exports(
+            [[self.failed(second=12)], [self.failed(second=40)]])
+        self.assertEqual(len(merged), 2)
+        self.assertEqual(removed, 0)
+
+
 class CliTest(unittest.TestCase):
     def run_cli(self, argv):
         out, err = io.StringIO(), io.StringIO()
@@ -245,6 +312,41 @@ class CliTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("Likely source: WS-1042", out)
         self.assertNotIn("asmith", out)
+
+    def test_same_export_twice_is_not_double_counted(self):
+        fixture = str(FIXTURES / "events.csv")
+        code, out = self.run_cli([fixture, fixture, "--user", "jdoe",
+                                  "--format", "json"])
+        self.assertEqual(code, 0)
+        report = json.loads(out)
+        self.assertEqual(report["events_analyzed"], 9)
+        self.assertEqual(report["lockouts"], 2)
+        self.assertEqual(report["duplicates_removed"], 9)
+
+    def test_duplicates_shown_only_when_removed(self):
+        fixture = str(FIXTURES / "events.csv")
+        code, out = self.run_cli([fixture, "--user", "jdoe"])
+        self.assertEqual(code, 0)
+        self.assertNotIn("Duplicates", out)
+        code, out = self.run_cli([fixture, fixture, "--user", "jdoe"])
+        self.assertEqual(code, 0)
+        self.assertIn("Events analyzed : 9", out)
+        self.assertIn("Duplicates      : 9 removed (overlapping exports)",
+                      out)
+        code, out = self.run_cli([fixture, fixture, "--user", "jdoe",
+                                  "--quiet"])
+        self.assertEqual(code, 0)
+        self.assertEqual(out.splitlines()[0],
+                         "events=9 lockouts=2 failed=7 users=1 "
+                         "duplicates_removed=9")
+
+    def test_version_matches_pyproject(self):
+        import re
+        pyproject = (Path(__file__).resolve().parent.parent
+                     / "pyproject.toml").read_text(encoding="utf-8")
+        declared = re.search(r'^version = "([^"]+)"', pyproject, re.M)
+        self.assertIsNotNone(declared)
+        self.assertEqual(ls.__version__, declared.group(1))
 
     def test_json_report(self):
         code, out = self.run_cli([str(FIXTURES / "events.json"),

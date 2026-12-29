@@ -29,7 +29,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-__version__ = "0.3.1"
+__version__ = "0.4.0"
 
 LOCKOUT_ID = 4740
 FAILED_LOGON_ID = 4625
@@ -455,6 +455,49 @@ def parse_text(text: str, filename: str = "") -> list[Event]:
 # Analysis
 # --------------------------------------------------------------------------
 
+def _event_key(event: Event) -> tuple:
+    """Identity of an event for de-duplication across overlapping exports.
+
+    Normalized the same way the report groups events (user and source
+    case-insensitively, hostname without its domain suffix). The DC that
+    logged the event is not part of the identity: the same event can
+    show up in exports from two DCs. The timestamp is used as exported,
+    so distinct events a fraction of a second apart stay distinct.
+    """
+    return (event.time, event.event_id, event.user.lower(),
+            event.source_key, event.ip.strip().lower(),
+            event.logon_type, event.substatus.lower())
+
+
+def merge_event_exports(exports: list[list[Event]]) -> tuple[list[Event], int]:
+    """Merge several exports without double-counting their overlap.
+
+    Identical events inside one export can be legitimate (a burst of
+    failed logons within the same second), so they are never collapsed
+    within a file. Instead each export counts its copies of every
+    event, and the merged result keeps the largest count seen in any
+    single export, not the sum: overlapping exports describe the same
+    reality. Returns the merged events and how many duplicate copies
+    were removed.
+    """
+    max_counts: Counter = Counter()
+    total = 0
+    for export in exports:
+        total += len(export)
+        for key, count in Counter(_event_key(e) for e in export).items():
+            if count > max_counts[key]:
+                max_counts[key] = count
+    merged: list[Event] = []
+    kept: Counter = Counter()
+    for export in exports:
+        for event in export:
+            key = _event_key(event)
+            if kept[key] < max_counts[key]:
+                merged.append(event)
+                kept[key] += 1
+    return merged, total - len(merged)
+
+
 @dataclass
 class SourceStats:
     source: str
@@ -582,7 +625,8 @@ def fmt_time(dt: datetime | None) -> str:
     return dt.strftime("%Y-%m-%d %H:%M") if dt else "-"
 
 
-def render_text(events: list[Event], analysis: dict, top: int) -> str:
+def render_text(events: list[Event], analysis: dict, top: int,
+                duplicates_removed: int = 0) -> str:
     lines = []
     lockouts = sum(1 for e in events if e.is_lockout)
     failed = len(events) - lockouts
@@ -591,6 +635,9 @@ def render_text(events: list[Event], analysis: dict, top: int) -> str:
     lines.append("=================")
     lines.append(f"Events analyzed : {len(events)} "
                  f"({lockouts} lockouts / 4740, {failed} failed logons / 4625)")
+    if duplicates_removed:
+        lines.append(f"{'Duplicates':<16}: {duplicates_removed} removed "
+                     "(overlapping exports)")
     if times:
         lines.append(f"Time range      : {fmt_time(min(times))} .. "
                      f"{fmt_time(max(times))} UTC")
@@ -649,13 +696,17 @@ def render_text(events: list[Event], analysis: dict, top: int) -> str:
     return "\n".join(lines)
 
 
-def render_quiet(events: list[Event], analysis: dict) -> str:
+def render_quiet(events: list[Event], analysis: dict,
+                 duplicates_removed: int = 0) -> str:
     """Summary only: one header line, then one line per user."""
     lockouts = sum(1 for e in events if e.is_lockout)
     users = sorted(analysis["users"].values(),
                    key=lambda u: (u.lockouts, u.failed), reverse=True)
-    lines = [f"events={len(events)} lockouts={lockouts} "
-             f"failed={len(events) - lockouts} users={len(users)}"]
+    header = (f"events={len(events)} lockouts={lockouts} "
+              f"failed={len(events) - lockouts} users={len(users)}")
+    if duplicates_removed:
+        header += f" duplicates_removed={duplicates_removed}"
+    lines = [header]
     for stats in users:
         likely = stats.likely_source
         lines.append(
@@ -664,7 +715,8 @@ def render_quiet(events: list[Event], analysis: dict) -> str:
     return "\n".join(lines)
 
 
-def render_json(events: list[Event], analysis: dict, top: int) -> str:
+def render_json(events: list[Event], analysis: dict, top: int,
+                duplicates_removed: int = 0) -> str:
     users = []
     for stats in sorted(analysis["users"].values(),
                         key=lambda u: (u.lockouts, u.failed), reverse=True):
@@ -688,6 +740,7 @@ def render_json(events: list[Event], analysis: dict, top: int) -> str:
     hours = sorted({bucket for bucket, _ in analysis["timeline"]})
     report = {
         "events_analyzed": len(events),
+        "duplicates_removed": duplicates_removed,
         "lockouts": sum(1 for e in events if e.is_lockout),
         "failed_logons": sum(1 for e in events if not e.is_lockout),
         "users": users,
@@ -715,7 +768,8 @@ def build_parser() -> argparse.ArgumentParser:
                     "of Security events 4740 (lockout) and 4625 (failed logon). "
                     "Input can be CSV, JSON or XML (wevtutil / Get-WinEvent).")
     parser.add_argument("files", nargs="+", metavar="FILE",
-                        help="export file(s) to analyze; '-' reads stdin")
+                        help="export file(s) to analyze; '-' reads stdin. "
+                             "Overlapping exports are de-duplicated")
     parser.add_argument("--user", metavar="NAME",
                         help="only this account (DOMAIN\\name and name@domain work too)")
     parser.add_argument("--since", metavar="WHEN",
@@ -759,7 +813,11 @@ def main(argv: list[str] | None = None) -> int:
               file=sys.stderr)
         return 2
 
-    events: list[Event] = []
+    # Keep each export separate until the merge: de-duplication counts
+    # copies per export, so the file boundaries are the whole point.
+    # Filtering each export first makes the removed-duplicates count
+    # describe the report actually shown.
+    exports: list[list[Event]] = []
     for name in args.files:
         try:
             raw = sys.stdin.buffer.read() if name == "-" else Path(name).read_bytes()
@@ -768,21 +826,22 @@ def main(argv: list[str] | None = None) -> int:
                   file=sys.stderr)
             return 2
         try:
-            events.extend(parse_text(decode_bytes(raw),
-                                     "" if name == "-" else name))
+            parsed = parse_text(decode_bytes(raw),
+                                "" if name == "-" else name)
         except Exception as exc:  # malformed export: say so, don't traceback
             print(f"lockoutsrc: cannot parse {name}: {exc}", file=sys.stderr)
             return 2
+        exports.append(filter_events(parsed, args.user, since,
+                                     until=until, source=args.source))
 
-    events = filter_events(events, args.user, since,
-                           until=until, source=args.source)
+    events, duplicates_removed = merge_event_exports(exports)
     analysis = analyze(events)
     if args.format == "json":
-        print(render_json(events, analysis, args.top))
+        print(render_json(events, analysis, args.top, duplicates_removed))
     elif args.quiet:
-        print(render_quiet(events, analysis))
+        print(render_quiet(events, analysis, duplicates_removed))
     else:
-        print(render_text(events, analysis, args.top))
+        print(render_text(events, analysis, args.top, duplicates_removed))
     return 0
 
 
